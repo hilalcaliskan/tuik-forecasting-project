@@ -1,0 +1,2 @@
+"tuik_dataset_name","theme_category","table_name","selected_variable","data_frequency","time_coverage_start","time_coverage_end","latest_available_observation","latest_available_value","forecast_target_period","number_of_observations","missing_values","duplicate_periods","data_access_date"
+"Domestic Producer Price Index","Price Statistics","Domestic Producer Price Index (2003=100)","Domestic Producer Price Index, Index Numbers [2003=100]","Monthly","2006-01-01","2026-04-01","2026-04-01",5308.46,"2026-05-01",244,0,0,"2026-05-24"

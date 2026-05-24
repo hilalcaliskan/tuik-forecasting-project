@@ -1,0 +1,13 @@
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+cache/
+temp/
+*.xls
+*.xlsx
+*.csv
+!outputs/tables/*.csv

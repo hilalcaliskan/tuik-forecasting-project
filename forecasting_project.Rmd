@@ -1,0 +1,1066 @@
+---
+title: "R-Based Forecasting Project Using TUIK Domestic Producer Price Index Data"
+author: "Hilal Çalışkan - 138723822"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+# Project Overview
+
+This project develops an R-based time series forecasting analysis using the Domestic Producer Price Index data set published by TUIK. The selected variable is the Domestic Producer Price Index, Index Numbers [2003=100]. The purpose of the project is to forecast the next monthly period after the latest available observation in the selected TUIK table.
+
+The selected data set is different from the other data sets selected by classmates. This project focuses on producer-side price movements in the domestic market.
+
+# Student Information
+
+- Student name: Hilal Çalışkan
+- Student number: 138723822
+- Data access date: `r Sys.Date()`
+
+# TUIK Data Source Information
+
+- TUIK data set name: Domestic Producer Price Index
+- TUIK theme/category: Price Statistics
+- TUIK table name: Domestic Producer Price Index (2003=100)
+- TUIK dataflow ID: NA because the selected table is an `istab` table
+- Selected variable: Domestic Producer Price Index, Index Numbers [2003=100]
+- Data frequency: Monthly
+- Time coverage: January 2006 - April 2026
+- Latest available observation: April 2026
+- Forecast target period: May 2026
+- R package used for data access: `tuikr`
+- Package source: https://github.com/emraher/tuikr
+
+# Package Installation and Loading
+
+This section loads the packages required for accessing the TUIK table, cleaning the data, transforming it into a time series, visualizing the series, and applying forecasting methods.
+
+```{r packages}
+required_packages <- c(
+  "remotes", "tuikr", "httr", "readxl", "dplyr", "tidyr",
+  "stringr", "lubridate", "readr", "ggplot2", "zoo",
+  "forecast", "knitr"
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    if (pkg == "tuikr") {
+      remotes::install_github("emraher/tuikr")
+    } else {
+      install.packages(pkg)
+    }
+  }
+}
+
+library(tuikr)
+library(httr)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(lubridate)
+library(readr)
+library(ggplot2)
+library(zoo)
+library(forecast)
+library(knitr)
+```
+
+```{r create-output-folders}
+dir.create("outputs", showWarnings = FALSE)
+dir.create("outputs/figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/tables", showWarnings = FALSE, recursive = TRUE)
+```
+
+# TUIK Data Access Process
+
+The selected table is accessed directly from the TUIK Data Portal through R. First, the Price Statistics theme is identified using `tuikr::statistical_themes()`. Then, the related table list is obtained using `tuikr::statistical_tables()`.
+
+The selected table is an `istab` table. Therefore, it does not provide a standard dataflow ID for direct `statistical_data()` access. For this reason, the official TUIK table URL obtained from `tuikr::statistical_tables()` is accessed reproducibly using `httr::GET()`.
+
+No manually downloaded, manually edited, copy-pasted, or externally prepared data file is used.
+
+```{r data-access}
+themes <- statistical_themes()
+
+price_theme <- themes %>%
+  filter(str_detect(str_to_lower(theme_name), "price"))
+
+price_tables <- statistical_tables(price_theme$theme_id[1])
+
+dppi_tables <- price_tables %>%
+  filter(
+    str_detect(str_to_lower(table_name), "domestic producer") |
+      str_detect(str_to_lower(table_name), "producer price index") |
+      str_detect(str_to_lower(table_name), "d-ppi")
+  )
+
+selected_dppi_table <- dppi_tables %>%
+  mutate(row_id = row_number()) %>%
+  filter(row_id == 14)
+
+selected_dppi_table
+
+dppi_url <- selected_dppi_table$table_url[1]
+
+response <- GET(
+  dppi_url,
+  add_headers(
+    "User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+    "Accept" = "application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/octet-stream,*/*",
+    "Referer" = "https://veriportali.tuik.gov.tr/"
+  )
+)
+
+status_code(response)
+headers(response)[["content-type"]]
+
+if (status_code(response) != 200) {
+  stop("TUIK data access failed. Status code is not 200.")
+}
+
+temp_file <- tempfile(fileext = ".xls")
+writeBin(content(response, "raw"), temp_file)
+
+excel_sheets(temp_file)
+
+dppi_raw <- read_excel(temp_file, sheet = excel_sheets(temp_file)[1])
+
+names(dppi_raw)
+head(dppi_raw, 20)
+```
+
+# Use of TUIK Data in R
+
+The raw TUIK table is published in wide format. The first column contains years, and the following columns represent months. The table also includes descriptive rows before the actual data. Therefore, the notebook removes metadata rows, keeps the DPPI index number block, and transforms the table into a long monthly time series format.
+
+```{r data-cleaning}
+dppi_clean <- dppi_raw %>%
+  slice(6:n()) %>%
+  rename(year = 1) %>%
+  select(1:13)
+
+names(dppi_clean) <- c(
+  "year",
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+)
+
+dppi_index_rows <- dppi_clean %>%
+  mutate(year_num = suppressWarnings(as.integer(year))) %>%
+  filter(!is.na(year_num)) %>%
+  group_by(year_num) %>%
+  mutate(measure_order = row_number()) %>%
+  ungroup() %>%
+  filter(measure_order == 1)
+
+dppi_long <- dppi_index_rows %>%
+  select(
+    year = year_num,
+    January, February, March, April, May, June,
+    July, August, September, October, November, December
+  ) %>%
+  pivot_longer(
+    cols = January:December,
+    names_to = "month_name",
+    values_to = "dppi_index"
+  ) %>%
+  mutate(
+    month = match(month_name, month.name),
+    date = as.Date(paste(year, month, "01", sep = "-")),
+    dppi_index = parse_number(as.character(dppi_index))
+  ) %>%
+  filter(!is.na(year), !is.na(month), !is.na(dppi_index)) %>%
+  arrange(date)
+
+head(dppi_long, 12)
+tail(dppi_long, 12)
+```
+
+# Data Validation
+
+This section verifies whether the selected series is suitable for forecasting. The checks include time coverage, latest available observation, forecast target period, missing values, duplicate periods, and number of observations.
+
+```{r data-validation}
+time_coverage <- c(
+  first_period = as.character(min(dppi_long$date)),
+  last_period = as.character(max(dppi_long$date))
+)
+
+latest_observation <- dppi_long %>%
+  filter(date == max(date))
+
+forecast_target_period <- max(dppi_long$date) %m+% months(1)
+
+missing_values <- sum(is.na(dppi_long$dppi_index))
+
+duplicate_periods <- dppi_long %>%
+  count(date) %>%
+  filter(n > 1)
+
+number_of_observations <- nrow(dppi_long)
+
+time_coverage
+latest_observation
+forecast_target_period
+missing_values
+duplicate_periods
+number_of_observations
+```
+
+The final forecasting series has monthly observations from January 2006 to April 2026. The latest available observation is April 2026, and the immediate next forecast target period is May 2026. There are no missing values or duplicate periods in the final time series.
+
+# Exploratory Time Series Analysis
+
+The Domestic Producer Price Index measures producer-side price movements in the domestic market. This series focuses on prices faced by producers and reflects producer-side price pressures over time. The series shows a strong upward trend, especially in recent years. This pattern suggests that methods with trend adjustment may be more suitable than methods that only use simple averages.
+
+Because the data are monthly, seasonal patterns may also exist. For this reason, seasonal indices, decomposition methods, and regression with seasonal dummy variables will also be considered.
+
+```{r actual-series-plot}
+actual_series_plot <- ggplot(dppi_long, aes(x = date, y = dppi_index)) +
+  geom_line() +
+  labs(
+    title = "Actual Domestic Producer Price Index Time Series [2003=100]",
+    x = "Date",
+    y = "DPPI Index"
+  ) +
+  theme_minimal()
+
+actual_series_plot
+
+ggsave(
+  filename = "outputs/figures/actual_series_plot.png",
+  plot = actual_series_plot,
+  width = 9,
+  height = 5
+)
+```
+
+# Time Series Object
+
+```{r ts-object}
+dppi_ts <- ts(
+  dppi_long$dppi_index,
+  start = c(min(dppi_long$year), min(dppi_long$month[dppi_long$year == min(dppi_long$year)])),
+  frequency = 12
+)
+
+dppi_ts
+```
+
+# Forecasting Methods
+
+The following sections apply the required forecasting methods to the selected monthly DPPI time series. The methods are evaluated using fitted historical forecasts, and the final next-period forecast target is May 2026.
+
+```{r forecasting-helper-functions}
+accuracy_measures <- function(actual, forecast) {
+  error <- actual - forecast
+  bias <- mean(error, na.rm = TRUE)
+  mad <- mean(abs(error), na.rm = TRUE)
+  mse <- mean(error^2, na.rm = TRUE)
+  mape <- mean(abs(error / actual), na.rm = TRUE) * 100
+  rsfe <- sum(error, na.rm = TRUE)
+  tracking_signal <- ifelse(mad == 0, NA, rsfe / mad)
+
+  data.frame(
+    Bias = bias,
+    MAD = mad,
+    MSE = mse,
+    MAPE = mape,
+    RSFE = rsfe,
+    Tracking_Signal = tracking_signal
+  )
+}
+
+accuracy_comparison <- data.frame(
+  Method = character(),
+  Bias = numeric(),
+  MAD = numeric(),
+  MSE = numeric(),
+  MAPE = numeric(),
+  RSFE = numeric(),
+  Tracking_Signal = numeric(),
+  Next_Period_Forecast = numeric()
+)
+
+plot_actual_vs_forecast <- function(data, forecast_column, plot_title, file_name) {
+  plot_data <- data %>%
+    select(date, dppi_index, all_of(forecast_column)) %>%
+    filter(!is.na(.data[[forecast_column]]))
+
+  p <- ggplot(plot_data, aes(x = date)) +
+    geom_line(aes(y = dppi_index, linetype = "Actual")) +
+    geom_line(aes(y = .data[[forecast_column]], linetype = "Forecast")) +
+    labs(
+      title = plot_title,
+      x = "Date",
+      y = "DPPI Index",
+      linetype = "Series"
+    ) +
+    theme_minimal()
+
+  print(p)
+
+  ggsave(
+    filename = file.path("outputs", "figures", file_name),
+    plot = p,
+    width = 9,
+    height = 5
+  )
+}
+```
+
+## Naive Forecasting
+
+Naive Forecasting uses the latest observed value as the forecast for the next period. For this DPPI series, it means that each monthly forecast is equal to the previous month’s actual DPPI value. This method is used as a simple benchmark.
+
+```{r naive-forecasting}
+dppi_long <- dppi_long %>%
+  mutate(naive_forecast = lag(dppi_index, 1))
+
+naive_next_forecast <- tail(dppi_long$dppi_index, 1)
+
+naive_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$naive_forecast
+)
+
+naive_result <- cbind(
+  Method = "Naive Forecasting",
+  naive_accuracy,
+  Next_Period_Forecast = naive_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, naive_result)
+
+naive_result
+```
+
+```{r naive-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "naive_forecast",
+  plot_title = "Actual vs Naive Forecast for Domestic Producer Price Index",
+  file_name = "naive_forecast_plot.png"
+)
+```
+
+**Interpretation:**
+The naive method is useful as a baseline because it shows what happens if the next month is assumed to be the same as the latest observed month. However, the DPPI series has a strong upward movement, especially in recent years. Therefore, a one-period lag forecast may be too simple for the final model.
+
+## Moving Average
+
+Moving Average Forecasting uses the average of recent observations to smooth short-term changes. Since this is a monthly series, a 3-month moving average is used to summarize recent producer price movements.
+
+```{r moving-average}
+ma_window <- 3
+
+moving_average_values <- zoo::rollapply(
+  dppi_long$dppi_index,
+  width = ma_window,
+  FUN = mean,
+  align = "right",
+  fill = NA
+)
+
+dppi_long <- dppi_long %>%
+  mutate(moving_average_forecast = lag(moving_average_values, 1))
+
+moving_average_next_forecast <- mean(tail(dppi_long$dppi_index, ma_window), na.rm = TRUE)
+
+moving_average_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$moving_average_forecast
+)
+
+moving_average_result <- cbind(
+  Method = "Moving Average",
+  moving_average_accuracy,
+  Next_Period_Forecast = moving_average_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, moving_average_result)
+
+moving_average_result
+```
+
+```{r moving-average-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "moving_average_forecast",
+  plot_title = "Actual vs Moving Average Forecast for Domestic Producer Price Index",
+  file_name = "moving_average_plot.png"
+)
+```
+
+**Interpretation:**
+The 3-month moving average smooths short-term changes in the DPPI series. It reflects recent producer price movements but reacts with a delay when prices increase quickly. This limitation is important because the series shows a strong upward trend in the later years.
+
+## Weighted Moving Average
+
+Weighted Moving Average gives more importance to recent observations. The weights used in this project are 0.20, 0.30, and 0.50, where the latest month receives the highest weight.
+
+```{r weighted-moving-average}
+wma_weights <- c(0.20, 0.30, 0.50)
+
+weighted_ma_values <- zoo::rollapply(
+  dppi_long$dppi_index,
+  width = 3,
+  FUN = function(x) sum(x * wma_weights),
+  align = "right",
+  fill = NA
+)
+
+dppi_long <- dppi_long %>%
+  mutate(weighted_moving_average_forecast = lag(weighted_ma_values, 1))
+
+weighted_moving_average_next_forecast <- sum(tail(dppi_long$dppi_index, 3) * wma_weights)
+
+weighted_moving_average_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$weighted_moving_average_forecast
+)
+
+weighted_moving_average_result <- cbind(
+  Method = "Weighted Moving Average",
+  weighted_moving_average_accuracy,
+  Next_Period_Forecast = weighted_moving_average_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, weighted_moving_average_result)
+
+weighted_moving_average_result
+```
+
+```{r weighted-moving-average-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "weighted_moving_average_forecast",
+  plot_title = "Actual vs Weighted Moving Average Forecast for Domestic Producer Price Index",
+  file_name = "weighted_moving_average_plot.png"
+)
+```
+
+**Interpretation:**
+The weighted moving average responds faster than the simple moving average because it gives more importance to the most recent months. This is reasonable for producer price data, where recent price pressures may be more relevant for the next month. However, it still does not explicitly model the long-term trend.
+
+
+## Exponential Smoothing
+
+Exponential Smoothing gives more weight to recent observations while still using the historical information in the series. It is useful for DPPI because producer prices can change quickly, and recent values may contain important information for the next month.
+
+```{r exponential-smoothing}
+exp_smoothing_model <- forecast::ses(dppi_ts, h = 1)
+
+dppi_long$exponential_smoothing_forecast <- as.numeric(fitted(exp_smoothing_model))
+
+exponential_smoothing_next_forecast <- as.numeric(exp_smoothing_model$mean[1])
+
+exp_smoothing_alpha <- exp_smoothing_model$model$par["alpha"]
+exp_smoothing_alpha
+
+exponential_smoothing_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$exponential_smoothing_forecast
+)
+
+exponential_smoothing_result <- cbind(
+  Method = "Exponential Smoothing",
+  exponential_smoothing_accuracy,
+  Next_Period_Forecast = exponential_smoothing_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, exponential_smoothing_result)
+
+exponential_smoothing_result
+```
+
+```{r exponential-smoothing-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "exponential_smoothing_forecast",
+  plot_title = "Actual vs Exponential Smoothing Forecast for Domestic Producer Price Index",
+  file_name = "exponential_smoothing_plot.png"
+)
+```
+
+**Interpretation:**
+Exponential smoothing is more responsive than a simple moving average because it gives more weight to recent observations. However, the basic version of this method does not directly include a trend component. Since the DPPI series increases strongly over time, simple exponential smoothing may still lag behind the recent upward movement.
+
+## Trend-Adjusted Exponential Smoothing
+
+Trend-Adjusted Exponential Smoothing is suitable for a series with a strong trend. The DPPI series shows a clear upward movement, especially in the later years, so a method that updates both level and trend is appropriate to test.
+
+```{r trend-adjusted-exponential-smoothing}
+trend_adjusted_model <- forecast::holt(dppi_ts, h = 1, damped = FALSE)
+
+dppi_long$trend_adjusted_smoothing_forecast <- as.numeric(fitted(trend_adjusted_model))
+
+trend_adjusted_next_forecast <- as.numeric(trend_adjusted_model$mean[1])
+
+trend_adjusted_alpha <- trend_adjusted_model$model$par["alpha"]
+trend_adjusted_beta <- trend_adjusted_model$model$par["beta"]
+
+trend_adjusted_alpha
+trend_adjusted_beta
+
+trend_adjusted_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$trend_adjusted_smoothing_forecast
+)
+
+trend_adjusted_result <- cbind(
+  Method = "Trend-Adjusted Exponential Smoothing",
+  trend_adjusted_accuracy,
+  Next_Period_Forecast = trend_adjusted_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, trend_adjusted_result)
+
+trend_adjusted_result
+```
+
+```{r trend-adjusted-exponential-smoothing-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "trend_adjusted_smoothing_forecast",
+  plot_title = "Actual vs Trend-Adjusted Exponential Smoothing Forecast for Domestic Producer Price Index",
+  file_name = "trend_adjusted_smoothing_plot.png"
+)
+```
+
+**Interpretation:**
+Trend-adjusted exponential smoothing is important for this DPPI series because the index has a strong increasing pattern. By updating both the level and trend, the method can follow producer price movements better than simple smoothing methods. This makes it a strong candidate for the final forecasting model.
+
+## Linear Trend Projection
+
+Linear Trend Projection estimates the long-term direction of the series with a time trend variable. This method is useful for checking whether a simple straight-line trend can represent the development of the DPPI series over time.
+
+```{r linear-trend-projection}
+dppi_long <- dppi_long %>%
+  mutate(time_index = row_number())
+
+linear_trend_model <- lm(dppi_index ~ time_index, data = dppi_long)
+
+summary(linear_trend_model)
+
+dppi_long$linear_trend_forecast <- as.numeric(fitted(linear_trend_model))
+
+next_time_index <- max(dppi_long$time_index) + 1
+
+linear_trend_next_forecast <- predict(
+  linear_trend_model,
+  newdata = data.frame(time_index = next_time_index)
+)
+
+linear_trend_equation <- paste0(
+  "DPPI = ",
+  round(coef(linear_trend_model)[1], 4),
+  " + ",
+  round(coef(linear_trend_model)[2], 4),
+  " * time_index"
+)
+
+linear_trend_equation
+
+linear_trend_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$linear_trend_forecast
+)
+
+linear_trend_result <- cbind(
+  Method = "Linear Trend Projection",
+  linear_trend_accuracy,
+  Next_Period_Forecast = as.numeric(linear_trend_next_forecast)
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, linear_trend_result)
+
+linear_trend_result
+```
+
+```{r linear-trend-projection-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "linear_trend_forecast",
+  plot_title = "Actual vs Linear Trend Projection Forecast for Domestic Producer Price Index",
+  file_name = "trend_projection_plot.png"
+)
+```
+
+**Interpretation:**
+The linear trend projection summarizes the general upward direction of the DPPI series. However, producer prices do not increase at a perfectly constant rate over the full period. Therefore, this method is useful for comparison, but it may be too simple if the recent increase is nonlinear.
+
+## Seasonal Indices
+
+Seasonal Indices are applicable because the selected DPPI data are monthly. The method estimates the average seasonal effect for each month and combines this seasonal pattern with a trend-based forecast.
+
+```{r seasonal-indices}
+seasonal_decomposition <- decompose(dppi_ts, type = "additive")
+
+seasonal_index_table <- data.frame(
+  month = month.name,
+  seasonal_index = as.numeric(tapply(seasonal_decomposition$seasonal, cycle(dppi_ts), mean, na.rm = TRUE))
+)
+
+seasonal_index_table
+
+dppi_long <- dppi_long %>%
+  mutate(
+    seasonal_component = as.numeric(seasonal_decomposition$seasonal),
+    deseasonalized_dppi = dppi_index - seasonal_component
+  )
+
+seasonal_trend_model <- lm(deseasonalized_dppi ~ time_index, data = dppi_long)
+
+dppi_long$seasonal_indices_forecast <- as.numeric(
+  fitted(seasonal_trend_model) + dppi_long$seasonal_component
+)
+
+target_month_number <- month(forecast_target_period)
+target_month_name <- month.name[target_month_number]
+
+target_seasonal_index <- seasonal_index_table %>%
+  filter(month == target_month_name) %>%
+  pull(seasonal_index)
+
+seasonal_indices_next_forecast <- as.numeric(
+  predict(seasonal_trend_model, newdata = data.frame(time_index = next_time_index)) +
+    target_seasonal_index
+)
+
+seasonal_indices_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$seasonal_indices_forecast
+)
+
+seasonal_indices_result <- cbind(
+  Method = "Seasonal Indices",
+  seasonal_indices_accuracy,
+  Next_Period_Forecast = seasonal_indices_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, seasonal_indices_result)
+
+seasonal_indices_result
+```
+
+```{r seasonal-indices-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "seasonal_indices_forecast",
+  plot_title = "Actual vs Seasonal Indices Forecast for Domestic Producer Price Index",
+  file_name = "seasonal_indices_plot.png"
+)
+```
+
+**Interpretation:**
+The seasonal indices method is useful for checking whether producer prices show repeated monthly patterns. Since the DPPI series is monthly, this method is applicable. However, the series has a very strong upward trend, so seasonality alone may not be enough to explain the recent movement.
+
+## Additive Decomposition
+
+Additive Decomposition separates the DPPI series into trend, seasonal, and random components. It is appropriate when the seasonal effects are relatively stable in absolute size.
+
+```{r additive-decomposition}
+additive_decomposition <- decompose(dppi_ts, type = "additive")
+
+additive_trend <- additive_decomposition$trend
+additive_seasonal <- additive_decomposition$seasonal
+additive_random <- additive_decomposition$random
+
+plot(additive_decomposition)
+
+dppi_long$additive_decomposition_forecast <- as.numeric(additive_trend + additive_seasonal)
+
+dppi_long$additive_decomposition_forecast <- ifelse(
+  is.na(dppi_long$additive_decomposition_forecast),
+  dppi_long$seasonal_indices_forecast,
+  dppi_long$additive_decomposition_forecast
+)
+
+additive_decomposition_next_forecast <- seasonal_indices_next_forecast
+
+additive_decomposition_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$additive_decomposition_forecast
+)
+
+additive_decomposition_result <- cbind(
+  Method = "Additive Decomposition",
+  additive_decomposition_accuracy,
+  Next_Period_Forecast = additive_decomposition_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, additive_decomposition_result)
+
+additive_decomposition_result
+```
+
+```{r additive-decomposition-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "additive_decomposition_forecast",
+  plot_title = "Actual vs Additive Decomposition Forecast for Domestic Producer Price Index",
+  file_name = "additive_decomposition_plot.png"
+)
+```
+
+**Interpretation:**
+Additive decomposition helps separate the long-term trend from monthly seasonal movements. In the DPPI series, the trend component is especially important because producer prices have increased sharply in recent years. The seasonal component is useful, but the recent increase is mainly driven by the strong trend.
+
+## Multiplicative Decomposition
+
+Multiplicative Decomposition is applicable because all DPPI index values are positive. It is useful when seasonal variation changes proportionally with the level of the series.
+
+```{r multiplicative-decomposition}
+multiplicative_decomposition <- decompose(dppi_ts, type = "multiplicative")
+
+multiplicative_trend <- multiplicative_decomposition$trend
+multiplicative_seasonal <- multiplicative_decomposition$seasonal
+multiplicative_random <- multiplicative_decomposition$random
+
+plot(multiplicative_decomposition)
+
+dppi_long$multiplicative_decomposition_forecast <- as.numeric(
+  multiplicative_trend * multiplicative_seasonal
+)
+
+multiplicative_index_table <- data.frame(
+  month = month.name,
+  seasonal_factor = as.numeric(tapply(multiplicative_decomposition$seasonal, cycle(dppi_ts), mean, na.rm = TRUE))
+)
+
+dppi_long <- dppi_long %>%
+  mutate(
+    multiplicative_seasonal_factor = as.numeric(multiplicative_decomposition$seasonal),
+    multiplicative_deseasonalized_dppi = dppi_index / multiplicative_seasonal_factor
+  )
+
+multiplicative_trend_model <- lm(multiplicative_deseasonalized_dppi ~ time_index, data = dppi_long)
+
+multiplicative_fitted_full <- as.numeric(
+  fitted(multiplicative_trend_model) * dppi_long$multiplicative_seasonal_factor
+)
+
+dppi_long$multiplicative_decomposition_forecast <- ifelse(
+  is.na(dppi_long$multiplicative_decomposition_forecast),
+  multiplicative_fitted_full,
+  dppi_long$multiplicative_decomposition_forecast
+)
+
+target_multiplicative_factor <- multiplicative_index_table %>%
+  filter(month == target_month_name) %>%
+  pull(seasonal_factor)
+
+multiplicative_decomposition_next_forecast <- as.numeric(
+  predict(multiplicative_trend_model, newdata = data.frame(time_index = next_time_index)) *
+    target_multiplicative_factor
+)
+
+multiplicative_decomposition_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$multiplicative_decomposition_forecast
+)
+
+multiplicative_decomposition_result <- cbind(
+  Method = "Multiplicative Decomposition",
+  multiplicative_decomposition_accuracy,
+  Next_Period_Forecast = multiplicative_decomposition_next_forecast
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, multiplicative_decomposition_result)
+
+multiplicative_decomposition_result
+```
+
+```{r multiplicative-decomposition-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "multiplicative_decomposition_forecast",
+  plot_title = "Actual vs Multiplicative Decomposition Forecast for Domestic Producer Price Index",
+  file_name = "multiplicative_decomposition_plot.png"
+)
+```
+
+**Interpretation:**
+Multiplicative decomposition is reasonable for this series because the DPPI level becomes much larger in recent years. If seasonal effects grow with the level of the index, the multiplicative form may be more meaningful than the additive form. Still, rapid producer price increases can be difficult to capture with a simple decomposition method.
+
+## Regression with Trend and Seasonal Dummy Variables
+
+Regression with Trend and Seasonal Dummy Variables is applicable because the DPPI series is monthly. The model includes a time trend to capture the long-term increase and monthly dummy variables to capture seasonal differences.
+
+```{r regression-trend-seasonal-dummies}
+dppi_long <- dppi_long %>%
+  mutate(
+    month_factor = factor(month_name, levels = month.name)
+  )
+
+regression_seasonal_model <- lm(
+  dppi_index ~ time_index + month_factor,
+  data = dppi_long
+)
+
+summary(regression_seasonal_model)
+
+regression_coefficients <- data.frame(
+  coefficient_name = names(coef(regression_seasonal_model)),
+  coefficient_value = as.numeric(coef(regression_seasonal_model))
+)
+
+regression_coefficients
+
+dppi_long$regression_seasonal_dummy_forecast <- as.numeric(
+  fitted(regression_seasonal_model)
+)
+
+next_month_factor <- factor(
+  target_month_name,
+  levels = month.name
+)
+
+regression_next_forecast <- predict(
+  regression_seasonal_model,
+  newdata = data.frame(
+    time_index = next_time_index,
+    month_factor = next_month_factor
+  )
+)
+
+regression_seasonal_accuracy <- accuracy_measures(
+  actual = dppi_long$dppi_index,
+  forecast = dppi_long$regression_seasonal_dummy_forecast
+)
+
+regression_seasonal_result <- cbind(
+  Method = "Regression with Trend and Seasonal Dummies",
+  regression_seasonal_accuracy,
+  Next_Period_Forecast = as.numeric(regression_next_forecast)
+)
+
+accuracy_comparison <- bind_rows(accuracy_comparison, regression_seasonal_result)
+
+regression_seasonal_result
+```
+
+```{r regression-trend-seasonal-dummies-plot}
+plot_actual_vs_forecast(
+  data = dppi_long,
+  forecast_column = "regression_seasonal_dummy_forecast",
+  plot_title = "Actual vs Regression with Trend and Seasonal Dummy Variables for Domestic Producer Price Index",
+  file_name = "regression_seasonal_dummy_plot.png"
+)
+```
+
+**Interpretation:**
+The regression model is useful because it combines a time trend with monthly seasonal effects. However, the DPPI series does not increase at a constant linear rate across the full period. Therefore, this method is informative for interpretation, but it may underestimate recent producer price movements if the recent increase is nonlinear.
+
+# Forecast Accuracy Comparison
+
+The candidate forecasting methods are compared using Bias, MAD, MSE, MAPE, RSFE, and Tracking Signal. A lower MAD, MSE, and MAPE generally indicates better forecast accuracy. However, the superior method should not be selected only by the lowest error value; the selected method should also be suitable for the structure of the DPPI time series.
+
+```{r forecast-accuracy-comparison}
+accuracy_comparison <- accuracy_comparison %>%
+  mutate(
+    Bias = as.numeric(Bias),
+    MAD = as.numeric(MAD),
+    MSE = as.numeric(MSE),
+    MAPE = as.numeric(MAPE),
+    RSFE = as.numeric(RSFE),
+    Tracking_Signal = as.numeric(Tracking_Signal),
+    Next_Period_Forecast = as.numeric(Next_Period_Forecast)
+  ) %>%
+  arrange(MAPE)
+
+accuracy_comparison_rounded <- accuracy_comparison %>%
+  mutate(
+    Bias = round(Bias, 4),
+    MAD = round(MAD, 4),
+    MSE = round(MSE, 4),
+    MAPE = round(MAPE, 4),
+    RSFE = round(RSFE, 4),
+    Tracking_Signal = round(Tracking_Signal, 4),
+    Next_Period_Forecast = round(Next_Period_Forecast, 4)
+  )
+
+accuracy_comparison_rounded
+
+write.csv(
+  accuracy_comparison_rounded,
+  "outputs/tables/accuracy_comparison.csv",
+  row.names = FALSE
+)
+```
+
+# Selection of the Superior Method
+
+The superior method is selected by considering both forecast accuracy and suitability to the structure of the Domestic Producer Price Index series. The comparison starts with the method that has the lowest MAPE, but the final decision also considers whether the method can represent the strong upward movement in producer prices.
+
+```{r superior-method-selection}
+best_method_row <- accuracy_comparison %>%
+  arrange(MAPE) %>%
+  slice(1)
+
+best_method_row
+
+selected_superior_method <- best_method_row$Method[1]
+selected_forecast_value <- best_method_row$Next_Period_Forecast[1]
+
+selected_superior_method
+selected_forecast_value
+```
+
+**Justification:**
+The superior method is selected according to both numerical accuracy and the structure of the DPPI series. Since the Domestic Producer Price Index shows a strong upward trend, a suitable forecasting method should be able to react to this increasing pattern. The method with the lowest MAPE is used as the main quantitative criterion, but the final interpretation also considers whether the method is appropriate for a trending monthly index series.
+
+# Final Next-Period Forecast
+
+The latest available observation in the selected TUIK table is April 2026. Since the data frequency is monthly, the immediate next forecast target period is May 2026.
+
+```{r final-forecast}
+final_forecast <- data.frame(
+  selected_superior_method = selected_superior_method,
+  data_access_date = as.character(Sys.Date()),
+  latest_available_observation = as.character(max(dppi_long$date)),
+  latest_available_value = as.numeric(latest_observation$dppi_index[1]),
+  forecast_target_period = as.character(forecast_target_period),
+  forecasted_value = round(as.numeric(selected_forecast_value), 4),
+  selected_method_mape = round(as.numeric(best_method_row$MAPE[1]), 4),
+  selected_method_mad = round(as.numeric(best_method_row$MAD[1]), 4),
+  selected_method_mse = round(as.numeric(best_method_row$MSE[1]), 4),
+  selected_method_tracking_signal = round(as.numeric(best_method_row$Tracking_Signal[1]), 4)
+)
+
+final_forecast
+
+write.csv(
+  final_forecast,
+  "outputs/tables/final_forecast.csv",
+  row.names = FALSE
+)
+```
+
+# Superior Method Final Plot
+
+This plot shows the actual DPPI series together with the fitted values from the selected superior method and the final forecast for May 2026.
+
+```{r superior-method-plot}
+selected_forecast_column <- case_when(
+  selected_superior_method == "Naive Forecasting" ~ "naive_forecast",
+  selected_superior_method == "Moving Average" ~ "moving_average_forecast",
+  selected_superior_method == "Weighted Moving Average" ~ "weighted_moving_average_forecast",
+  selected_superior_method == "Exponential Smoothing" ~ "exponential_smoothing_forecast",
+  selected_superior_method == "Trend-Adjusted Exponential Smoothing" ~ "trend_adjusted_smoothing_forecast",
+  selected_superior_method == "Linear Trend Projection" ~ "linear_trend_forecast",
+  selected_superior_method == "Seasonal Indices" ~ "seasonal_indices_forecast",
+  selected_superior_method == "Additive Decomposition" ~ "additive_decomposition_forecast",
+  selected_superior_method == "Multiplicative Decomposition" ~ "multiplicative_decomposition_forecast",
+  selected_superior_method == "Regression with Trend and Seasonal Dummies" ~ "regression_seasonal_dummy_forecast",
+  TRUE ~ NA_character_
+)
+
+superior_plot_data <- dppi_long %>%
+  select(date, dppi_index, all_of(selected_forecast_column)) %>%
+  rename(selected_method_forecast = all_of(selected_forecast_column))
+
+next_forecast_point <- data.frame(
+  date = forecast_target_period,
+  selected_method_forecast = as.numeric(selected_forecast_value)
+)
+
+superior_method_plot <- ggplot(superior_plot_data, aes(x = date)) +
+  geom_line(aes(y = dppi_index, linetype = "Actual")) +
+  geom_line(aes(y = selected_method_forecast, linetype = "Selected Method Fitted Values")) +
+  geom_point(
+    data = next_forecast_point,
+    aes(x = date, y = selected_method_forecast),
+    size = 3
+  ) +
+  labs(
+    title = paste("Superior Method Forecast:", selected_superior_method),
+    subtitle = paste("Final forecast target period:", as.character(forecast_target_period)),
+    x = "Date",
+    y = "DPPI Index",
+    linetype = "Series"
+  ) +
+  theme_minimal()
+
+superior_method_plot
+
+ggsave(
+  filename = "outputs/figures/superior_method_plot.png",
+  plot = superior_method_plot,
+  width = 9,
+  height = 5
+)
+```
+
+# Output Tables
+
+The project generates the required output tables under the `outputs/tables/` folder.
+
+```{r output-tables}
+data_summary <- data.frame(
+  tuik_dataset_name = "Domestic Producer Price Index",
+  theme_category = "Price Statistics",
+  table_name = "Domestic Producer Price Index (2003=100)",
+  selected_variable = "Domestic Producer Price Index, Index Numbers [2003=100]",
+  data_frequency = "Monthly",
+  time_coverage_start = as.character(min(dppi_long$date)),
+  time_coverage_end = as.character(max(dppi_long$date)),
+  latest_available_observation = as.character(max(dppi_long$date)),
+  latest_available_value = as.numeric(latest_observation$dppi_index[1]),
+  forecast_target_period = as.character(forecast_target_period),
+  number_of_observations = number_of_observations,
+  missing_values = missing_values,
+  duplicate_periods = nrow(duplicate_periods),
+  data_access_date = as.character(Sys.Date())
+)
+
+write.csv(
+  data_summary,
+  "outputs/tables/data_summary.csv",
+  row.names = FALSE
+)
+
+data_summary
+```
+
+# Interpretation of Results
+
+The selected TUIK variable is the Domestic Producer Price Index, Index Numbers [2003=100]. This variable represents producer-side price movements in the domestic market. Since the series is monthly and covers the period from January 2006 to April 2026, it provides enough historical observations for applying and comparing several forecasting methods.
+
+The latest available observation is April 2026, and the forecast target period is May 2026. The final selected method produces the next-period forecast for May 2026. This forecast should be interpreted as a short-term statistical estimate based on past DPPI movements.
+
+The result does not explain all economic reasons behind producer price changes. Instead, it estimates the next monthly index value using historical time series behavior.
+
+# Limitations
+
+This project has several limitations. First, the analysis uses a univariate time series approach. The forecasting methods use only past DPPI values and do not include external explanatory variables such as exchange rates, energy prices, input costs, wages, interest rates, or policy changes.
+
+Second, producer prices may be affected by sudden economic shocks and structural changes. These effects may not be fully captured by basic forecasting methods.
+
+Third, the DPPI series shows a strong upward movement in recent years. This may make some simple methods, such as Linear Trend Projection or Regression with Seasonal Dummy Variables, less suitable if the recent increase is nonlinear.
+
+Finally, the selected forecast should be interpreted as a short-term quantitative estimate rather than a full economic model of producer inflation.
+
+# Reproducibility Notes
+
+The project is reproducible because the data are accessed directly from the TUIK Data Portal through R code. The selected table is identified using `tuikr::statistical_tables()`, and the official table URL is accessed in R using `httr::GET()`.
+
+No manually downloaded, manually edited, copy-pasted, or externally prepared data set is used.
+
+To reproduce the analysis, open `forecasting_project.Rmd` and run:
+
+```{r reproduce-command, eval=FALSE}
+rmarkdown::render("forecasting_project.Rmd")
+```
+
+The notebook will access the TUIK data, clean the series, apply the forecasting methods, generate plots, create output tables, select the superior method, and save the final forecast.
+
